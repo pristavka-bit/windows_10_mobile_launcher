@@ -1,28 +1,37 @@
 package com.example.plitka
 
+import android.animation.ValueAnimator
+import android.app.ActivityOptions
 import android.content.*
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.AlarmClock
 import android.provider.CalendarContract
 import android.provider.Settings
-import android.view.Gravity
-import android.view.View
-import android.view.ViewGroup
+import android.view.*
+import android.view.animation.AccelerateInterpolator
+import android.view.animation.DecelerateInterpolator
 import android.widget.*
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.PopupMenu
+import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.ColorUtils
+import androidx.core.view.WindowCompat
+import androidx.core.view.doOnLayout
 import androidx.recyclerview.widget.*
 import androidx.viewpager2.widget.ViewPager2
 import java.text.SimpleDateFormat
 import java.util.*
+import kotlin.math.hypot
 
 private const val MP = ViewGroup.LayoutParams.MATCH_PARENT
 private const val WC = ViewGroup.LayoutParams.WRAP_CONTENT
@@ -30,6 +39,7 @@ private const val WC = ViewGroup.LayoutParams.WRAP_CONTENT
 data class AppInfo(val label: String, val pkg: String)
 /** id: имя пакета или "@clock" / "@date"; size: 1 = малая, 2 = средняя, 4 = широкая */
 data class Tile(val id: String, var size: Int)
+private object SettingsRow
 
 class TileVH(
     val root: FrameLayout, val icon: ImageView, val big: TextView,
@@ -45,24 +55,40 @@ class RowVH(v: View, val icon: ImageView, val label: TextView) : RecyclerView.Vi
 class MainActivity : AppCompatActivity() {
     private val tiles = mutableListOf<Tile>()
     private var apps = listOf<AppInfo>()
-    private var rows = listOf<Any>()          // String = буква-заголовок, AppInfo = приложение
+    private var rows = listOf<Any>()          // String = буква, AppInfo = приложение, SettingsRow = пункт настроек
     private var editing = false
-    private val accent = Color.parseColor("#1E6FD9")
+    private var awayRv: RecyclerView? = null  // список, который «улетел» при запуске приложения
+
+    // настройки персонализации
+    private val palette = listOf("#1E6FD9", "#D6342C", "#2F9E44", "#E8710A", "#8E44AD", "#00897B", "#C2185B", "#5D6B78", "#6D4C41", "#00ACC1")
+    private var accent = Color.parseColor("#1E6FD9")
+    private var dark = true
+    private var wall = false
+    private var trans = 0
+    private val bg get() = if (dark) Color.BLACK else Color.WHITE
+    private val fg get() = if (dark) Color.WHITE else Color.BLACK
+    private val tileColor get() = ColorUtils.setAlphaComponent(accent, 255 * (100 - trans) / 100)
+
     private val handler = Handler(Looper.getMainLooper())
     private val gap by lazy { dp(6) }
     private val unit by lazy { (resources.displayMetrics.widthPixels - 2 * dp(10) - 3 * gap) / 4 }
     private val prefs by lazy { getSharedPreferences("plitka", MODE_PRIVATE) }
-    private val light = Typeface.create("sans-serif-light", Typeface.NORMAL)
+    private val thin = Typeface.create("sans-serif-light", Typeface.NORMAL)
     private lateinit var tilesRv: RecyclerView
     private lateinit var listRv: RecyclerView
     private lateinit var pager: ViewPager2
     private lateinit var helper: ItemTouchHelper
+    private lateinit var settingsView: ScrollView
     private val pkgReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, i: Intent?) = reload()
     }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun fmt(p: String) = SimpleDateFormat(p, Locale.getDefault()).format(Date())
+    private fun animOn() = prefs.getBoolean("anim", true) && ValueAnimator.areAnimatorsEnabled()
+    private fun accentOf(a: String): Int =
+        if (a == "system" && Build.VERSION.SDK_INT >= 31) resources.getColor(android.R.color.system_accent1_600, theme)
+        else Color.parseColor(if (a == "system") palette[0] else a)
 
     override fun onCreate(s: Bundle?) {
         super.onCreate(s)
@@ -105,28 +131,210 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(24), 0, dp(40))
         }
         pager = ViewPager2(this).apply { adapter = Pages(listOf(tilesRv, listRv)) }
-        setContentView(pager)
+        settingsView = ScrollView(this).apply { visibility = View.GONE; isClickable = true }
+        val root = FrameLayout(this)
+        root.addView(pager, FrameLayout.LayoutParams(MP, MP))
+        root.addView(settingsView, FrameLayout.LayoutParams(MP, MP))
+        setContentView(root)
+        applyTheme()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (editing) setEditing(false) else if (pager.currentItem != 0) pager.currentItem = 0
+                if (settingsView.visibility == View.VISIBLE) hideSettings()
+                else if (editing) setEditing(false)
+                else if (pager.currentItem != 0) pager.currentItem = 0
             }
         })
         val f = IntentFilter(Intent.ACTION_PACKAGE_ADDED).apply {
             addAction(Intent.ACTION_PACKAGE_REMOVED); addDataScheme("package")
         }
         ContextCompat.registerReceiver(this, pkgReceiver, f, ContextCompat.RECEIVER_NOT_EXPORTED)
+        tilesRv.doOnLayout { playIn(tilesRv) }   // плитки «въезжают» при запуске
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)   // кнопка «Домой»
+        if (settingsView.visibility == View.VISIBLE) hideSettings()
         if (editing) setEditing(false)
         if (pager.currentItem != 0) pager.currentItem = 0 else tilesRv.smoothScrollToPosition(0)
     }
 
-    override fun onResume() { super.onResume(); handler.post(ticker) }
+    override fun onResume() {
+        super.onResume()
+        handler.post(ticker)
+        awayRv?.let { playIn(it); awayRv = null }   // возврат плиток после закрытия приложения
+    }
     override fun onPause() { super.onPause(); handler.removeCallbacks(ticker) }
     override fun onDestroy() { super.onDestroy(); unregisterReceiver(pkgReceiver) }
+
+    // ---------- тема ----------
+    private fun loadPrefs() {
+        accent = accentOf(prefs.getString("acc", palette[0]) ?: palette[0])
+        dark = prefs.getBoolean("dark", true)
+        wall = prefs.getBoolean("wall", false)
+        trans = prefs.getInt("tr", 0)
+    }
+
+    private fun applyTheme() {
+        loadPrefs()
+        if (wall) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
+            window.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SHOW_WALLPAPER)
+            window.setBackgroundDrawable(ColorDrawable(bg))
+        }
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !dark
+            isAppearanceLightNavigationBars = !dark
+        }
+        listRv.setBackgroundColor(if (wall) ColorUtils.setAlphaComponent(bg, 0xB8) else Color.TRANSPARENT)
+        tilesRv.adapter!!.notifyDataSetChanged(); listRv.adapter!!.notifyDataSetChanged()
+    }
+
+    // ---------- экран настроек ----------
+    private fun buildSettings() {
+        fun text(t: String, sp: Float, c: Int = fg, light: Boolean = false) = TextView(this).apply {
+            text = t; textSize = sp; setTextColor(c); if (light) typeface = thin
+        }
+        fun head(t: String) = text(t, 14f, Color.parseColor("#8D8D8D")).apply { setPadding(0, dp(22), 0, dp(8)) }
+        fun chip(t: String, on: Boolean, f: () -> Unit) = TextView(this).apply {
+            text = t; textSize = 16f
+            setTextColor(if (on) Color.WHITE else fg)
+            setBackgroundColor(if (on) accent else ColorUtils.setAlphaComponent(fg, 0x22))
+            setPadding(dp(18), dp(10), dp(18), dp(10))
+            setOnClickListener { f() }
+        }
+        fun sw(t: String, on: Boolean, f: (Boolean) -> Unit) = SwitchCompat(this).apply {
+            text = t; textSize = 16f; setTextColor(fg); isChecked = on
+            setOnCheckedChangeListener { _, v -> f(v) }
+        }
+        fun chips(vararg items: View) = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            items.forEach { addView(it, LinearLayout.LayoutParams(WC, WC).apply { rightMargin = dp(8) }) }
+        }
+
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(24), dp(20), dp(40))
+        }
+        col.addView(text("Персонализация", 34f, fg, true))
+
+        val prev = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.parseColor("#F6A04D"), Color.parseColor("#C2185B"), Color.parseColor("#2B5876"))
+            )
+        }
+        repeat(3) {
+            prev.addView(View(this).apply { setBackgroundColor(tileColor) },
+                LinearLayout.LayoutParams(dp(64), dp(64)).apply { rightMargin = dp(8) })
+        }
+        val squares = (0 until 3).map { prev.getChildAt(it) }
+        col.addView(prev, LinearLayout.LayoutParams(MP, WC).apply { topMargin = dp(16) })
+
+        col.addView(head("Цвет акцента"))
+        val cur = prefs.getString("acc", palette[0]) ?: palette[0]
+        val grid = GridLayout(this).apply { columnCount = 6 }
+        val all = palette + (if (Build.VERSION.SDK_INT >= 31) listOf("system") else emptyList())
+        for (c in all) {
+            val v = View(this).apply {
+                background = GradientDrawable().apply {
+                    setColor(accentOf(c)); setStroke(dp(3), if (c == cur) fg else Color.TRANSPARENT)
+                }
+                setOnClickListener { prefs.edit().putString("acc", c).apply(); applyTheme(); buildSettings() }
+            }
+            grid.addView(v, GridLayout.LayoutParams().apply { width = dp(44); height = dp(44); setMargins(0, 0, dp(8), dp(8)) })
+        }
+        col.addView(grid)
+        if (Build.VERSION.SDK_INT >= 31) col.addView(text("Последний цвет берётся из системных обоев", 12f, Color.parseColor("#8D8D8D")))
+
+        col.addView(head("Тема"))
+        col.addView(chips(
+            chip("Тёмная", dark) { prefs.edit().putBoolean("dark", true).apply(); applyTheme(); buildSettings() },
+            chip("Светлая", !dark) { prefs.edit().putBoolean("dark", false).apply(); applyTheme(); buildSettings() }
+        ))
+
+        col.addView(head("Начальный экран"))
+        col.addView(sw("Показывать обои под плитками", wall) { prefs.edit().putBoolean("wall", it).apply(); applyTheme() })
+        val tv = text("Прозрачность плиток: $trans%", 14f)
+        tv.setPadding(0, dp(16), 0, 0)
+        col.addView(tv)
+        col.addView(SeekBar(this).apply {
+            max = 70; progress = trans
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
+                    trans = p; tv.text = "Прозрачность плиток: $p%"
+                    squares.forEach { it.setBackgroundColor(tileColor) }
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {
+                    prefs.edit().putInt("tr", trans).apply(); tilesRv.adapter!!.notifyDataSetChanged()
+                }
+            })
+        })
+
+        col.addView(head("Анимации"))
+        col.addView(sw("Анимации плиток и запуска приложений", prefs.getBoolean("anim", true)) { prefs.edit().putBoolean("anim", it).apply() })
+
+        col.addView(head("Раскладка"))
+        col.addView(chips(chip("Сбросить плитки", false) {
+            prefs.edit().remove("tiles").apply(); tiles.clear(); loadTiles(); tilesRv.adapter!!.notifyDataSetChanged()
+            Toast.makeText(this, "Плитки сброшены", Toast.LENGTH_SHORT).show()
+        }))
+
+        settingsView.setBackgroundColor(bg)
+        settingsView.removeAllViews()
+        settingsView.addView(col)
+    }
+
+    private fun showSettings() {
+        buildSettings()
+        settingsView.visibility = View.VISIBLE
+        settingsView.cameraDistance = 12000f * resources.displayMetrics.density
+        settingsView.pivotX = 0f
+        if (animOn()) {
+            settingsView.rotationY = -75f; settingsView.alpha = 0f
+            settingsView.animate().rotationY(0f).alpha(1f).setDuration(260).setInterpolator(DecelerateInterpolator()).start()
+        } else { settingsView.rotationY = 0f; settingsView.alpha = 1f }
+    }
+
+    private fun hideSettings() {
+        if (animOn()) settingsView.animate().rotationY(-75f).alpha(0f).setDuration(200)
+            .setInterpolator(AccelerateInterpolator()).withEndAction { settingsView.visibility = View.GONE }.start()
+        else settingsView.visibility = View.GONE
+    }
+
+    // ---------- анимации «турникет» ----------
+    /** Плитки/строки поворачиваются вокруг левого края экрана и исчезают; нажатая — последней. */
+    private fun turnAway(rv: RecyclerView, tapped: View) {
+        awayRv = rv
+        val kids = (0 until rv.childCount).map { rv.getChildAt(it) }
+        kids.sortedByDescending { hypot((it.left - tapped.left).toFloat(), (it.top - tapped.top).toFloat()) }
+            .forEachIndexed { idx, v ->
+                v.cameraDistance = 12000f * resources.displayMetrics.density
+                v.pivotX = -v.left.toFloat(); v.pivotY = v.height / 2f
+                v.animate().rotationY(-75f).alpha(0f).setStartDelay(minOf(idx * 10L, 150L))
+                    .setDuration(200).setInterpolator(AccelerateInterpolator()).start()
+            }
+    }
+
+    /** Обратное движение: плитки «въезжают» по очереди. */
+    private fun playIn(rv: RecyclerView) {
+        val kids = (0 until rv.childCount).map { rv.getChildAt(it) }
+        if (!animOn()) { kids.forEach { it.alpha = 1f; it.rotationY = 0f }; return }
+        kids.forEachIndexed { idx, v ->
+            v.cameraDistance = 12000f * resources.displayMetrics.density
+            v.pivotX = -v.left.toFloat(); v.pivotY = v.height / 2f
+            v.rotationY = -75f; v.alpha = 0f
+            v.animate().rotationY(0f).alpha(1f).setStartDelay(minOf(idx * 18L, 260L))
+                .setDuration(280).setInterpolator(DecelerateInterpolator())
+                .withEndAction { v.pivotX = v.width / 2f; v.pivotY = v.height / 2f }.start()
+        }
+    }
 
     // ---------- данные ----------
     private fun loadApps() {
@@ -137,6 +345,7 @@ class MainActivity : AppCompatActivity() {
             .distinctBy { it.pkg }
             .sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.label })
         val out = mutableListOf<Any>()
+        out += SettingsRow
         var cur = ""
         for (a in apps) {
             val c = a.label.firstOrNull()?.takeIf { it.isLetter() }?.uppercase() ?: "#"
@@ -172,16 +381,28 @@ class MainActivity : AppCompatActivity() {
 
     private fun setEditing(v: Boolean) { editing = v; tilesRv.adapter!!.notifyDataSetChanged() }
 
-    private fun launch(id: String) {
-        try {
-            val i = when (id) {
+    private fun launch(id: String, from: View? = null, rv: RecyclerView? = null) {
+        val i = try {
+            when (id) {
                 "@clock" -> Intent(AlarmClock.ACTION_SHOW_ALARMS)
                 "@date" -> Intent(Intent.ACTION_VIEW, CalendarContract.CONTENT_URI.buildUpon().appendPath("time").build())
                 else -> packageManager.getLaunchIntentForPackage(id)
             }
-            i?.let { startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-        } catch (e: Exception) {
+        } catch (e: Exception) { null }
+        if (i == null) { Toast.makeText(this, "Не удалось открыть", Toast.LENGTH_SHORT).show(); return }
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        // приложение «вырастает» из нажатой плитки
+        val opts = from?.let { ActivityOptions.makeScaleUpAnimation(it, 0, 0, it.width, it.height).toBundle() }
+        if (from != null && rv != null && animOn()) {
+            turnAway(rv, from)
+            handler.postDelayed({ start(i, opts) }, 170)
+        } else start(i, opts)
+    }
+
+    private fun start(i: Intent, o: Bundle?) {
+        try { startActivity(i, o) } catch (e: Exception) {
             Toast.makeText(this, "Не удалось открыть", Toast.LENGTH_SHORT).show()
+            awayRv?.let { playIn(it) }; awayRv = null
         }
     }
 
@@ -233,6 +454,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun flip(vh: TileVH) {
         val r = vh.root
+        r.pivotX = r.width / 2f; r.pivotY = r.height / 2f
         r.cameraDistance = 9000f * resources.displayMetrics.density
         r.animate().rotationX(90f).setDuration(180).withEndAction {
             vh.showBack = !vh.showBack
@@ -282,14 +504,14 @@ class MainActivity : AppCompatActivity() {
 
         override fun onCreateViewHolder(p: ViewGroup, t: Int): TileVH {
             val c = p.context
-            val root = FrameLayout(c).apply { setBackgroundColor(accent) }
+            val root = FrameLayout(c)
             val icon = ImageView(c)
             val big = TextView(c).apply {
-                textSize = 40f; setTextColor(Color.WHITE); typeface = light; setPadding(dp(10), 0, dp(10), dp(22))
+                textSize = 40f; setTextColor(Color.WHITE); typeface = thin; setPadding(dp(10), 0, dp(10), dp(22))
             }
             val label = TextView(c).apply { textSize = 12f; setTextColor(Color.WHITE); setPadding(dp(8), 0, dp(8), dp(6)) }
             val back = TextView(c).apply {
-                textSize = 22f; setTextColor(Color.WHITE); typeface = light
+                textSize = 22f; setTextColor(Color.WHITE); typeface = thin
                 gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), 0, dp(10), 0)
             }
             root.addView(icon, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER))
@@ -304,7 +526,8 @@ class MainActivity : AppCompatActivity() {
             val rowsN = if (t.size == 1) 1 else 2
             vh.root.layoutParams = GridLayoutManager.LayoutParams(MP, rowsN * (unit + gap) - gap)
                 .apply { setMargins(gap / 2, gap / 2, gap / 2, gap / 2) }
-            vh.root.rotationX = 0f
+            vh.root.setBackgroundColor(tileColor)
+            vh.root.alpha = 1f; vh.root.rotationX = 0f; vh.root.rotationY = 0f
             vh.root.scaleX = if (editing) 0.94f else 1f
             vh.root.scaleY = vh.root.scaleX
             vh.showBack = false
@@ -317,21 +540,35 @@ class MainActivity : AppCompatActivity() {
                 try { vh.icon.setImageDrawable(packageManager.getApplicationIcon(t.id)) } catch (e: Exception) {}
             }
             setTexts(vh, t); applyFace(vh)
-            vh.root.setOnClickListener { if (editing) tileMenu(it, vh) else launch(t.id) }
+            // «вдавливание» плитки при касании
+            vh.root.setOnTouchListener { v, e ->
+                if (!editing && animOn()) when (e.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        v.pivotX = v.width / 2f; v.pivotY = v.height / 2f
+                        v.cameraDistance = 9000f * resources.displayMetrics.density
+                        v.animate().rotationY((e.x / v.width - .5f) * 18f).rotationX(-(e.y / v.height - .5f) * 18f)
+                            .scaleX(.95f).scaleY(.95f).setDuration(90).start()
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                        v.animate().rotationX(0f).rotationY(0f).scaleX(1f).scaleY(1f).setDuration(150).start()
+                }
+                false
+            }
+            vh.root.setOnClickListener { if (editing) tileMenu(it, vh) else launch(t.id, it, tilesRv) }
             vh.root.setOnLongClickListener { if (editing) false else { setEditing(true); true } }
         }
     }
 
     inner class ListAdapter : RecyclerView.Adapter<RecyclerView.ViewHolder>() {
         override fun getItemCount() = rows.size
-        override fun getItemViewType(p: Int) = if (rows[p] is String) 0 else 1
+        override fun getItemViewType(p: Int) = when (rows[p]) { is String -> 0; is AppInfo -> 1; else -> 2 }
 
         override fun onCreateViewHolder(parent: ViewGroup, t: Int): RecyclerView.ViewHolder {
             val c = parent.context
             if (t == 0) {
                 val tv = TextView(c).apply {
-                    textSize = 24f; gravity = Gravity.CENTER; setTextColor(accent); typeface = light
-                    background = GradientDrawable().apply { setStroke(dp(2), accent) }
+                    textSize = 24f; gravity = Gravity.CENTER; typeface = thin
+                    background = GradientDrawable()
                     layoutParams = RecyclerView.LayoutParams(dp(44), dp(44)).apply { setMargins(dp(14), dp(12), 0, dp(2)) }
                 }
                 return object : RecyclerView.ViewHolder(tv) {}
@@ -340,8 +577,8 @@ class MainActivity : AppCompatActivity() {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(14), 0, dp(14), 0); layoutParams = RecyclerView.LayoutParams(MP, dp(56))
             }
-            val iv = ImageView(c).apply { setPadding(dp(5), dp(5), dp(5), dp(5)); setBackgroundColor(accent) }
-            val tv = TextView(c).apply { textSize = 20f; setTextColor(Color.WHITE); typeface = light }
+            val iv = ImageView(c).apply { setPadding(dp(5), dp(5), dp(5), dp(5)) }
+            val tv = TextView(c).apply { textSize = 20f; typeface = thin }
             row.addView(iv, LinearLayout.LayoutParams(dp(40), dp(40)))
             row.addView(tv, LinearLayout.LayoutParams(WC, WC).apply { leftMargin = dp(14) })
             return RowVH(row, iv, tv)
@@ -349,12 +586,29 @@ class MainActivity : AppCompatActivity() {
 
         override fun onBindViewHolder(h: RecyclerView.ViewHolder, p: Int) {
             val r = rows[p]
-            if (r is String) { (h.itemView as TextView).text = r; return }
-            val a = r as AppInfo
+            h.itemView.alpha = 1f; h.itemView.rotationY = 0f
+            if (r is String) {
+                val tv = h.itemView as TextView
+                tv.text = r; tv.setTextColor(accent)
+                (tv.background as GradientDrawable).setStroke(dp(2), accent)
+                return
+            }
             h as RowVH
+            h.icon.setBackgroundColor(accent)
+            h.label.setTextColor(fg)
+            if (r is SettingsRow) {
+                h.label.text = "Настройки Плитки"
+                h.icon.setImageResource(android.R.drawable.ic_menu_preferences)
+                h.icon.setColorFilter(Color.WHITE)
+                h.itemView.setOnClickListener { showSettings() }
+                h.itemView.setOnLongClickListener(null)
+                return
+            }
+            val a = r as AppInfo
             h.label.text = a.label
+            h.icon.clearColorFilter()
             try { h.icon.setImageDrawable(packageManager.getApplicationIcon(a.pkg)) } catch (e: Exception) {}
-            h.itemView.setOnClickListener { launch(a.pkg) }
+            h.itemView.setOnClickListener { launch(a.pkg, it, listRv) }
             h.itemView.setOnLongClickListener { appMenu(it, a); true }
         }
     }
