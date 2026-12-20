@@ -167,13 +167,14 @@ class MainActivity : AppCompatActivity() {
         setContentView(wallHost); applyTheme()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() = when {
+            override fun handleOnBackPressed() {
+                when {
                 settingsView.visibility == View.VISIBLE -> toggleSettings(false)
                 editing -> { editing = false; tilesRv.adapter!!.notifyDataSetChanged(); wallHost.invalidate() }
                 pager.currentItem != 0 -> pager.currentItem = 0
                 else -> Unit
             }
-        })
+        }})
         ContextCompat.registerReceiver(this, pkgReceiver, IntentFilter(Intent.ACTION_PACKAGE_ADDED).apply { addAction(Intent.ACTION_PACKAGE_REMOVED); addDataScheme("package") }, ContextCompat.RECEIVER_NOT_EXPORTED)
         tilesRv.doOnLayout { playIn(tilesRv) }
     } 
