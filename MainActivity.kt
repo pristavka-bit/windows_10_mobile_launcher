@@ -1,3 +1,4 @@
+// Плитка: версия 4 (экран блокировки, радужка, ПИН-код)
 package com.example.plitka
 
 import android.animation.ValueAnimator
@@ -5,6 +6,28 @@ import android.app.ActivityOptions
 import android.content.*
 import android.graphics.Color
 import android.graphics.Rect
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.BitmapShader
+import android.graphics.Canvas
+import android.graphics.LinearGradient
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RadialGradient
+import android.graphics.Shader
+import android.animation.ObjectAnimator
+import android.text.InputFilter
+import android.text.InputType
+import android.view.animation.LinearInterpolator
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.widget.doAfterTextChanged
+import java.io.File
+import java.security.MessageDigest
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
@@ -53,7 +76,85 @@ class TileVH(
 
 class RowVH(v: View, val icon: ImageView, val label: TextView) : RecyclerView.ViewHolder(v)
 
-/** Раскладка плиток: клетки заполняются по порядку, 4 маленькие плитки складываются в блок 2×2. */
+/** «Радужка»: фото (или нарисованный глаз) в круге, волны и линия сканирования. */
+class IrisView(c: Context) : View(c) {
+    var bitmap: Bitmap? = null
+    var phase = 0f
+    var done = 0f
+    var flash = 0f
+    var ringColor = Color.parseColor("#1E6FD9")
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private fun d(v: Float) = v * resources.displayMetrics.density
+
+    override fun onDraw(cv: Canvas) {
+        val cx = width / 2f
+        val cy = height / 2f
+        val r = minOf(cx, cy) * 0.74f
+        p.shader = null
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = d(2f)
+        for (k in 0..2) {
+            val t = (phase + k / 3f) % 1f
+            p.color = Color.argb(((1f - t) * 170 * (1f - done)).toInt(), 255, 255, 255)
+            cv.drawCircle(cx, cy, r * (1.02f + 0.3f * t), p)
+        }
+        p.style = Paint.Style.FILL
+        val bmp = bitmap
+        if (bmp != null) {
+            val sh = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            val sc = maxOf(2 * r / bmp.width, 2 * r / bmp.height)
+            val m = Matrix()
+            m.setScale(sc, sc)
+            m.postTranslate(cx - bmp.width * sc / 2, cy - bmp.height * sc / 2)
+            sh.setLocalMatrix(m)
+            p.shader = sh
+            cv.drawCircle(cx, cy, r, p)
+            p.shader = null
+        } else {
+            p.shader = RadialGradient(
+                cx, cy, r,
+                intArrayOf(Color.BLACK, Color.BLACK, ColorUtils.blendARGB(ringColor, Color.WHITE, .35f),
+                    ColorUtils.blendARGB(ringColor, Color.BLACK, .55f), Color.BLACK),
+                floatArrayOf(0f, .27f, .40f, .86f, 1f), Shader.TileMode.CLAMP
+            )
+            cv.drawCircle(cx, cy, r, p)
+            p.shader = null
+            p.style = Paint.Style.STROKE
+            p.strokeWidth = d(1f)
+            p.color = Color.argb(45, 255, 255, 255)
+            for (i in 0 until 48) {
+                val a = (i * 2 * PI / 48).toFloat()
+                cv.drawLine(cx + cos(a) * r * .3f, cy + sin(a) * r * .3f, cx + cos(a) * r * .92f, cy + sin(a) * r * .92f, p)
+            }
+            p.style = Paint.Style.FILL
+            p.color = Color.argb(200, 255, 255, 255)
+            cv.drawCircle(cx - r * .14f, cy - r * .14f, r * .06f, p)
+        }
+        if (done < 1f) {
+            cv.save()
+            val clip = Path()
+            clip.addCircle(cx, cy, r, Path.Direction.CW)
+            cv.clipPath(clip)
+            val y = cy - r + 2 * r * (0.5f - 0.5f * cos(phase * 2 * PI).toFloat())
+            val band = r * .28f
+            p.style = Paint.Style.FILL
+            p.shader = LinearGradient(0f, y - band, 0f, y + band, intArrayOf(0, Color.argb(130, 255, 255, 255), 0), null, Shader.TileMode.CLAMP)
+            cv.drawRect(cx - r, y - band, cx + r, y + band, p)
+            p.shader = null
+            cv.restore()
+        }
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = d(3f)
+        p.color = ColorUtils.blendARGB(Color.WHITE, ringColor, done)
+        cv.drawCircle(cx, cy, r, p)
+        if (flash > 0f) {
+            p.style = Paint.Style.FILL
+            p.color = Color.argb((flash * 200).toInt(), 255, 255, 255)
+            cv.drawCircle(cx, cy, r, p)
+        }
+    }
+}
+
 class TileLayoutManager(
     private val cols: () -> Int,
     private val gap: () -> Int,
@@ -174,6 +275,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var helper: ItemTouchHelper
     private lateinit var settingsView: ScrollView
     private lateinit var backdrop: View
+    private lateinit var lock: LockView
+    private var needLock = false
+    private var irisBmp: Bitmap? = null
+    private val pickIris = registerForActivityResult(ActivityResultContracts.GetContent()) { uri -> if (uri != null) saveIris(uri) }
+    private val screenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context?, i: Intent?) { needLock = true; showLockIfNeeded() }
+    }
     private val pkgReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, i: Intent?) = reload()
     }
@@ -229,12 +337,15 @@ class MainActivity : AppCompatActivity() {
         root.addView(backdrop, FrameLayout.LayoutParams(MP, MP))
         root.addView(pager, FrameLayout.LayoutParams(MP, MP))
         root.addView(settingsView, FrameLayout.LayoutParams(MP, MP))
+        lock = LockView(this)
+        root.addView(lock, FrameLayout.LayoutParams(MP, MP))
         setContentView(root)
         applyTheme()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (settingsView.visibility == View.VISIBLE) hideSettings()
+                if (lock.visibility == View.VISIBLE) lock.goBack()
+                else if (settingsView.visibility == View.VISIBLE) hideSettings()
                 else if (editing) setEditing(false)
                 else if (pager.currentItem != 0) pager.currentItem = 0
             }
@@ -243,11 +354,14 @@ class MainActivity : AppCompatActivity() {
             addAction(Intent.ACTION_PACKAGE_REMOVED); addDataScheme("package")
         }
         ContextCompat.registerReceiver(this, pkgReceiver, f, ContextCompat.RECEIVER_NOT_EXPORTED)
+        ContextCompat.registerReceiver(this, screenReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF), ContextCompat.RECEIVER_NOT_EXPORTED)
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         tilesRv.doOnLayout { playIn(tilesRv) }   // плитки «въезжают» при запуске
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)   // кнопка «Домой»
+        if (lock.visibility == View.VISIBLE) { lock.goBack(); return }
         if (settingsView.visibility == View.VISIBLE) hideSettings()
         if (editing) setEditing(false)
         if (pager.currentItem != 0) pager.currentItem = 0 else tilesRv.smoothScrollBy(0, -100000)
@@ -257,9 +371,10 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         handler.post(ticker)
         awayRv?.let { playIn(it); awayRv = null }   // возврат плиток после закрытия приложения
+        if (needLock && prefs.getBoolean("lock_on", false) && lock.visibility != View.VISIBLE) showLock()
     }
     override fun onPause() { super.onPause(); handler.removeCallbacks(ticker) }
-    override fun onDestroy() { super.onDestroy(); unregisterReceiver(pkgReceiver) }
+    override fun onDestroy() { super.onDestroy(); unregisterReceiver(pkgReceiver); unregisterReceiver(screenReceiver) }
 
     // ---------- тема ----------
     private fun loadPrefs() {
@@ -310,6 +425,18 @@ class MainActivity : AppCompatActivity() {
         fun chips(vararg items: View) = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             items.forEach { addView(it, LinearLayout.LayoutParams(WC, WC).apply { rightMargin = dp(8) }) }
+        }
+
+        fun inputRow(label: String, key: String, def: String) = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(14), 0, 0)
+            addView(text(label, 13f, Color.parseColor("#8D8D8D")))
+            addView(EditText(this@MainActivity).apply {
+                setText(prefs.getString(key, def)); setTextColor(fg); textSize = 18f; setSingleLine()
+                setBackgroundColor(ColorUtils.setAlphaComponent(fg, 0x22))
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                doAfterTextChanged { prefs.edit().putString(key, it.toString()).apply() }
+            })
         }
 
         val col = LinearLayout(this).apply {
@@ -382,6 +509,34 @@ class MainActivity : AppCompatActivity() {
         col.addView(head("Анимации"))
         col.addView(sw("Анимации плиток и запуска приложений", prefs.getBoolean("anim", true)) { prefs.edit().putBoolean("anim", it).apply() })
 
+        col.addView(head("Экран блокировки"))
+        col.addView(sw("Включить экран блокировки Плитки", prefs.getBoolean("lock_on", false)) { prefs.edit().putBoolean("lock_on", it).apply() })
+        col.addView(text("Появляется после выключения экрана. Это оформление лаунчера, а не защита телефона: настоящую блокировку задаёт система.", 12f, Color.parseColor("#8D8D8D")).apply { setPadding(0, dp(6), 0, dp(6)) })
+        val mode = prefs.getString("lock_mode", "iris")
+        col.addView(text("Способ входа", 14f).apply { setPadding(0, dp(10), 0, dp(8)) })
+        col.addView(chips(
+            chip("Радужка (имитация)", mode == "iris") { prefs.edit().putString("lock_mode", "iris").apply(); buildSettings() },
+            chip("ПИН-код", mode == "pin") {
+                prefs.edit().putString("lock_mode", "pin").apply()
+                if (!prefs.contains("pin_hash")) askPin { buildSettings() } else buildSettings()
+            }
+        ))
+        col.addView(text("Фото радужки", 14f).apply { setPadding(0, dp(16), 0, dp(8)) })
+        val irisRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        irisRow.addView(IrisView(this).apply { bitmap = irisBitmap(); ringColor = accent; done = 1f }, LinearLayout.LayoutParams(dp(96), dp(96)))
+        irisRow.addView(chips(
+            chip("Выбрать фото", false) { pickIris.launch("image/*") },
+            chip("Убрать", false) { File(filesDir, "iris.jpg").delete(); irisBmp = null; buildSettings() }
+        ), LinearLayout.LayoutParams(WC, WC).apply { leftMargin = dp(12) })
+        col.addView(irisRow)
+        col.addView(inputRow("Имя пользователя", "user", "Пользователь"))
+        col.addView(inputRow("Название устройства", "device", Build.MODEL))
+        col.addView(chips(
+            chip(if (prefs.contains("pin_hash")) "Сменить ПИН-код" else "Задать ПИН-код", false) { askPin { buildSettings() } },
+            chip("Удалить ПИН", false) { prefs.edit().remove("pin_hash").apply(); buildSettings() }
+        ).apply { setPadding(0, dp(16), 0, 0) })
+        col.addView(chips(chip("Показать экран блокировки", false) { showLock() }).apply { setPadding(0, dp(16), 0, 0) })
+
         col.addView(head("Раскладка"))
         col.addView(chips(chip("Сбросить плитки", false) {
             prefs.edit().remove("tiles").apply(); tiles.clear(); loadTiles(); tilesRv.adapter!!.notifyDataSetChanged()
@@ -408,6 +563,61 @@ class MainActivity : AppCompatActivity() {
         if (animOn()) settingsView.animate().rotationY(-75f).alpha(0f).setDuration(200)
             .setInterpolator(AccelerateInterpolator()).withEndAction { settingsView.visibility = View.GONE }.start()
         else settingsView.visibility = View.GONE
+    }
+
+    // ---------- экран блокировки ----------
+    private fun showLock() {
+        if (settingsView.visibility == View.VISIBLE) settingsView.visibility = View.GONE
+        lock.reset()
+        lock.visibility = View.VISIBLE
+        pager.visibility = View.INVISIBLE
+    }
+
+    private fun showLockIfNeeded() { if (prefs.getBoolean("lock_on", false)) showLock() }
+
+    private fun hash(s: String) = MessageDigest.getInstance("SHA-256").digest("plitka:$s".toByteArray())
+        .joinToString("") { "%02x".format(it) }
+
+    private fun irisBitmap(): Bitmap? {
+        if (irisBmp == null) {
+            val f = File(filesDir, "iris.jpg")
+            if (f.exists()) irisBmp = BitmapFactory.decodeFile(f.path)
+        }
+        return irisBmp
+    }
+
+    private fun saveIris(uri: Uri) {
+        try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            var sample = 1
+            while (bounds.outWidth / sample > 1000) sample *= 2
+            val bmp = contentResolver.openInputStream(uri)?.use {
+                BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+            } ?: return
+            File(filesDir, "iris.jpg").outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+            irisBmp = null
+            buildSettings()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Не удалось загрузить фото", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun askPin(after: () -> Unit) {
+        val et = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            hint = "4–6 цифр"
+            filters = arrayOf(InputFilter.LengthFilter(6))
+        }
+        androidx.appcompat.app.AlertDialog.Builder(this).setTitle("ПИН-код").setView(et)
+            .setPositiveButton("Сохранить") { _, _ ->
+                val v = et.text.toString()
+                if (v.length in 4..6) prefs.edit().putString("pin_hash", hash(v)).putInt("pin_len", v.length).apply()
+                else Toast.makeText(this, "ПИН-код должен состоять из 4–6 цифр", Toast.LENGTH_SHORT).show()
+                after()
+            }
+            .setNegativeButton("Отмена") { _, _ -> after() }
+            .show()
     }
 
     // ---------- анимации «турникет» ----------
@@ -525,6 +735,7 @@ class MainActivity : AppCompatActivity() {
         var n = 0
         override fun run() {
             n++
+            if (lock.visibility == View.VISIBLE && lock.state == 0) lock.refresh()
             holders().forEach { vh ->
                 val p = vh.bindingAdapterPosition
                 if (p >= 0) setTexts(vh, tiles[p])
@@ -719,6 +930,194 @@ class MainActivity : AppCompatActivity() {
             try { h.icon.setImageDrawable(packageManager.getApplicationIcon(a.pkg)) } catch (e: Exception) {}
             h.itemView.setOnClickListener { launch(a.pkg, it, listRv) }
             h.itemView.setOnLongClickListener { appMenu(it, a); true }
+        }
+    }
+
+    /** Экран блокировки: время и дата, свайп вверх, затем радужка (имитация) или ПИН-код. */
+    inner class LockView(c: Context) : FrameLayout(c) {
+        var state = 0                       // 0 — экран блокировки, 1 — вход
+        private val entered = StringBuilder()
+        private var anim: ValueAnimator? = null
+        private var downY = 0f
+        private val timeTv = TextView(c).apply { textSize = 84f; typeface = thin; setTextColor(Color.WHITE); includeFontPadding = false }
+        private val dateTv = TextView(c).apply { textSize = 22f; typeface = thin; setTextColor(Color.WHITE) }
+        private val col = LinearLayout(c).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(28), dp(96), dp(28), 0) }
+        private val hint = TextView(c).apply { text = "↑\nПроведите вверх"; gravity = Gravity.CENTER; textSize = 14f; setTextColor(Color.WHITE) }
+        private val sign = LinearLayout(c).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            visibility = View.GONE; isClickable = true; setPadding(dp(24), dp(72), dp(24), dp(24))
+        }
+        private val nameTv = TextView(c).apply { textSize = 30f; typeface = thin; setTextColor(Color.WHITE); gravity = Gravity.CENTER }
+        private val devTv = TextView(c).apply { textSize = 14f; setTextColor(Color.argb(180, 255, 255, 255)); gravity = Gravity.CENTER }
+        private val iris = IrisView(c)
+        private val status = TextView(c).apply { textSize = 18f; typeface = thin; setTextColor(Color.WHITE); gravity = Gravity.CENTER }
+        private val dots = LinearLayout(c).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        private val keypad = GridLayout(c).apply { columnCount = 3 }
+        private val backBtn = TextView(c).apply { text = "Назад"; textSize = 16f; setTextColor(Color.WHITE); setPadding(dp(16), dp(12), dp(16), dp(12)) }
+
+        private val scanDone = Runnable {
+            status.text = "Здравствуйте, ${prefs.getString("user", "Пользователь")}"
+            ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 450
+                addUpdateListener {
+                    val v = it.animatedValue as Float
+                    iris.done = v
+                    iris.flash = (if (v < .3f) v / .3f else (1f - v) / .7f) * .8f
+                    iris.invalidate()
+                }
+                start()
+            }
+            handler.postDelayed(doUnlock, 1000)
+        }
+        private val doUnlock = Runnable { unlock() }
+
+        private fun pinMode() = prefs.getString("lock_mode", "iris") == "pin" && prefs.contains("pin_hash")
+
+        fun refresh() {
+            timeTv.text = fmt("HH:mm")
+            dateTv.text = fmt("EEEE, d MMMM")
+        }
+
+        fun reset() {
+            anim?.cancel()
+            handler.removeCallbacks(scanDone); handler.removeCallbacks(doUnlock)
+            col.animate().cancel(); sign.animate().cancel(); hint.animate().cancel()
+            state = 0; entered.clear()
+            rotationY = 0f; alpha = 1f
+            col.translationY = 0f; col.alpha = 1f; hint.alpha = 1f; hint.visibility = View.VISIBLE
+            sign.visibility = View.GONE
+            setBackgroundColor(if (wall) Color.argb(100, 0, 0, 0) else Color.BLACK)
+            refresh()
+        }
+
+        fun goBack() { if (state == 1) reset() }
+
+        private fun enter() {
+            state = 1
+            val pin = pinMode()
+            nameTv.text = prefs.getString("user", "Пользователь")
+            devTv.text = prefs.getString("device", Build.MODEL)
+            iris.visibility = if (pin) View.GONE else View.VISIBLE
+            dots.visibility = if (pin) View.VISIBLE else View.GONE
+            keypad.visibility = dots.visibility
+            entered.clear(); updateDots()
+            hint.visibility = View.GONE
+            sign.alpha = 0f; sign.visibility = View.VISIBLE
+            sign.animate().alpha(1f).setDuration(220).start()
+            col.animate().alpha(0f).translationY(-dp(40).toFloat()).setDuration(220).start()
+            if (pin) status.text = "Введите ПИН-код" else startScan()
+        }
+
+        private fun startScan() {
+            status.text = "Распознавание…"
+            iris.bitmap = irisBitmap(); iris.ringColor = accent; iris.done = 0f; iris.flash = 0f
+            anim?.cancel()
+            anim = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 1100; repeatCount = ValueAnimator.INFINITE; interpolator = LinearInterpolator()
+                addUpdateListener { iris.phase = it.animatedValue as Float; iris.invalidate() }
+                start()
+            }
+            handler.postDelayed(scanDone, 2300)
+        }
+
+        private fun updateDots() {
+            dots.removeAllViews()
+            val len = prefs.getInt("pin_len", 4)
+            for (i in 0 until len) {
+                val dot = View(context)
+                dot.background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setStroke(dp(2), Color.WHITE)
+                    setColor(if (i < entered.length) Color.WHITE else Color.TRANSPARENT)
+                }
+                dots.addView(dot, LinearLayout.LayoutParams(dp(14), dp(14)).apply { setMargins(dp(7), 0, dp(7), 0) })
+            }
+        }
+
+        private fun press(d: String) {
+            val len = prefs.getInt("pin_len", 4)
+            if (entered.length >= len) return
+            entered.append(d); updateDots()
+            if (entered.length == len) {
+                if (hash(entered.toString()) == prefs.getString("pin_hash", "")) {
+                    status.text = "Здравствуйте, ${prefs.getString("user", "Пользователь")}"
+                    handler.postDelayed(doUnlock, 500)
+                } else {
+                    status.text = "Неверный ПИН-код"
+                    performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    val s = dp(10).toFloat()
+                    ObjectAnimator.ofFloat(dots, "translationX", 0f, -s, s, -s * .7f, s * .7f, 0f).setDuration(350).start()
+                    handler.postDelayed({ entered.clear(); updateDots(); status.text = "Введите ПИН-код" }, 600)
+                }
+            }
+        }
+
+        /** Разблокировка: экран «поворачивается» как турникет, плитки въезжают. */
+        fun unlock() {
+            anim?.cancel()
+            handler.removeCallbacks(scanDone); handler.removeCallbacks(doUnlock)
+            needLock = false
+            pager.visibility = View.VISIBLE
+            if (animOn()) {
+                cameraDistance = 12000f * resources.displayMetrics.density
+                pivotX = 0f
+                animate().rotationY(-75f).alpha(0f).setDuration(260).setInterpolator(AccelerateInterpolator())
+                    .withEndAction { visibility = View.GONE; reset() }.start()
+                playIn(tilesRv)
+            } else { visibility = View.GONE; reset() }
+        }
+
+        override fun onTouchEvent(e: MotionEvent): Boolean {
+            if (state != 0) return super.onTouchEvent(e)
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> downY = e.rawY
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = minOf(0f, e.rawY - downY)
+                    col.translationY = dy
+                    col.alpha = (1f + dy / (height * 0.7f)).coerceIn(0f, 1f)
+                    hint.alpha = col.alpha
+                }
+                MotionEvent.ACTION_UP -> {
+                    val dy = e.rawY - downY
+                    if (dy < -dp(110) || abs(dy) < dp(8)) enter()
+                    else {
+                        col.animate().translationY(0f).alpha(1f).setDuration(180).start()
+                        hint.animate().alpha(1f).setDuration(180).start()
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    col.animate().translationY(0f).alpha(1f).setDuration(180).start()
+                    hint.alpha = 1f
+                }
+            }
+            return true
+        }
+
+        init {
+            col.addView(timeTv); col.addView(dateTv)
+            addView(col, FrameLayout.LayoutParams(MP, WC))
+            addView(hint, FrameLayout.LayoutParams(MP, WC, Gravity.BOTTOM).apply { bottomMargin = dp(36) })
+            sign.addView(nameTv); sign.addView(devTv)
+            sign.addView(iris, LinearLayout.LayoutParams(dp(220), dp(220)).apply { topMargin = dp(36) })
+            sign.addView(status, LinearLayout.LayoutParams(WC, WC).apply { topMargin = dp(12) })
+            sign.addView(dots, LinearLayout.LayoutParams(WC, WC).apply { topMargin = dp(28) })
+            sign.addView(keypad, LinearLayout.LayoutParams(WC, WC).apply { topMargin = dp(24) })
+            sign.addView(backBtn, LinearLayout.LayoutParams(WC, WC).apply { topMargin = dp(8) })
+            addView(sign, FrameLayout.LayoutParams(MP, MP))
+            backBtn.setOnClickListener { goBack() }
+            for (k in listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "⌫")) {
+                val key: View = if (k.isEmpty()) View(c) else TextView(c).apply {
+                    text = k; textSize = 26f; typeface = thin; gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE); setBackgroundColor(Color.argb(45, 255, 255, 255))
+                    setOnClickListener {
+                        if (k == "⌫") { if (entered.isNotEmpty()) { entered.deleteCharAt(entered.length - 1); updateDots() } }
+                        else press(k)
+                    }
+                }
+                keypad.addView(key, GridLayout.LayoutParams().apply { width = dp(76); height = dp(60); setMargins(dp(4), dp(4), dp(4), dp(4)) })
+            }
+            visibility = View.GONE
+            reset()
         }
     }
 
