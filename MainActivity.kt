@@ -176,7 +176,8 @@ class MainActivity : AppCompatActivity() {
         })
         ContextCompat.registerReceiver(this, pkgReceiver, IntentFilter(Intent.ACTION_PACKAGE_ADDED).apply { addAction(Intent.ACTION_PACKAGE_REMOVED); addDataScheme("package") }, ContextCompat.RECEIVER_NOT_EXPORTED)
         tilesRv.doOnLayout { playIn(tilesRv) }
-    } override fun onNewIntent(i: Intent) { super.onNewIntent(i); toggleSettings(false); editing = false; tilesRv.adapter!!.notifyDataSetChanged(); if (pager.currentItem != 0) pager.currentItem = 0 else tilesRv.smoothScrollToPosition(0) }
+    } 
+    override fun onNewIntent(i: Intent) { super.onNewIntent(i); toggleSettings(false); editing = false; tilesRv.adapter!!.notifyDataSetChanged(); if (pager.currentItem != 0) pager.currentItem = 0 else tilesRv.smoothScrollToPosition(0) }
     override fun onResume() { super.onResume(); handler.post(ticker); awayRv?.let { playIn(it); awayRv = null } }
     override fun onPause() { super.onPause(); handler.removeCallbacks(ticker) }
     override fun onDestroy() { super.onDestroy(); unregisterReceiver(pkgReceiver) }
