@@ -4,6 +4,7 @@ import android.animation.ValueAnimator
 import android.app.ActivityOptions
 import android.content.*
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
@@ -37,8 +38,8 @@ private const val MP = ViewGroup.LayoutParams.MATCH_PARENT
 private const val WC = ViewGroup.LayoutParams.WRAP_CONTENT
 
 data class AppInfo(val label: String, val pkg: String)
-/** id: имя пакета или "@clock" / "@date"; size: 1 = малая, 2 = средняя, 4 = широкая */
-data class Tile(val id: String, var size: Int)
+/** id: имя пакета или "@clock" / "@date"; size: 1 малая, 2 средняя, 4 широкая, 5 большая; bare: прозрачный фон */
+data class Tile(val id: String, var size: Int, var bare: Boolean = false)
 private object SettingsRow
 
 class TileVH(
@@ -51,6 +52,98 @@ class TileVH(
 }
 
 class RowVH(v: View, val icon: ImageView, val label: TextView) : RecyclerView.ViewHolder(v)
+
+/** Раскладка плиток: клетки заполняются по порядку, 4 маленькие плитки складываются в блок 2×2. */
+class TileLayoutManager(
+    private val cols: () -> Int,
+    private val gap: () -> Int,
+    private val sizeOf: (Int) -> Int
+) : RecyclerView.LayoutManager(), ItemTouchHelper.ViewDropHandler {
+    private var rects = listOf<Rect>()
+    private var contentHeight = 0
+    private var scrollY = 0
+
+    override fun generateDefaultLayoutParams() = RecyclerView.LayoutParams(WC, WC)
+    override fun canScrollVertically() = true
+    override fun prepareForDrop(view: View, target: View, x: Int, y: Int) {}
+
+    private fun maxScroll() = maxOf(0, contentHeight + paddingTop + paddingBottom - height)
+
+    private fun compute(count: Int) {
+        val c = cols()
+        val g = gap()
+        val unit = (width - paddingLeft - paddingRight - (c - 1) * g) / c
+        val occ = ArrayList<BooleanArray>()
+        fun free(r: Int, col: Int, w: Int, h: Int): Boolean {
+            for (rr in r until r + h) {
+                if (rr >= occ.size) continue
+                for (x in col until col + w) if (occ[rr][x]) return false
+            }
+            return true
+        }
+        val out = ArrayList<Rect>(count)
+        var maxRow = 0
+        for (i in 0 until count) {
+            val sz = sizeOf(i)
+            val w = when (sz) { 1 -> 1; 2 -> 2; else -> 4 }
+            val h = when (sz) { 1 -> 1; 5 -> 4; else -> 2 }
+            var r = 0
+            var cc = 0
+            var found = false
+            while (!found) {
+                cc = 0
+                while (cc + w <= c) {
+                    if (free(r, cc, w, h)) { found = true; break }
+                    cc++
+                }
+                if (!found) r++
+            }
+            while (occ.size < r + h) occ.add(BooleanArray(c))
+            for (rr in r until r + h) for (x in cc until cc + w) occ[rr][x] = true
+            val left = cc * (unit + g)
+            val top = r * (unit + g)
+            out.add(Rect(left, top, left + w * unit + (w - 1) * g, top + h * unit + (h - 1) * g))
+            maxRow = maxOf(maxRow, r + h)
+        }
+        rects = out
+        contentHeight = if (maxRow == 0) 0 else maxRow * (unit + gap()) - gap()
+    }
+
+    private fun layoutVisible(recycler: RecyclerView.Recycler) {
+        detachAndScrollAttachedViews(recycler)
+        for (i in rects.indices) {
+            val r = rects[i]
+            val top = paddingTop + r.top - scrollY
+            val bottom = paddingTop + r.bottom - scrollY
+            if (bottom < 0 || top > height) continue
+            val v = recycler.getViewForPosition(i)
+            addView(v)
+            v.measure(
+                View.MeasureSpec.makeMeasureSpec(r.width(), View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(r.height(), View.MeasureSpec.EXACTLY)
+            )
+            layoutDecoratedWithMargins(v, paddingLeft + r.left, top, paddingLeft + r.right, bottom)
+        }
+    }
+
+    override fun onLayoutChildren(recycler: RecyclerView.Recycler, state: RecyclerView.State) {
+        compute(state.itemCount)
+        scrollY = scrollY.coerceIn(0, maxScroll())
+        layoutVisible(recycler)
+    }
+
+    override fun scrollVerticallyBy(dy: Int, recycler: RecyclerView.Recycler, state: RecyclerView.State): Int {
+        val n = (scrollY + dy).coerceIn(0, maxScroll())
+        val d = n - scrollY
+        if (d != 0) { scrollY = n; layoutVisible(recycler) }
+        return d
+    }
+
+    override fun scrollToPosition(position: Int) {
+        scrollY = (rects.getOrNull(position)?.top ?: 0).coerceIn(0, maxScroll())
+        requestLayout()
+    }
+}
 
 class MainActivity : AppCompatActivity() {
     private val tiles = mutableListOf<Tile>()
@@ -71,7 +164,7 @@ class MainActivity : AppCompatActivity() {
 
     private val handler = Handler(Looper.getMainLooper())
     private var cols = 4                      // 4 крупные или 6 мелких колонок
-    private val gap get() = if (cols == 6) dp(4) else dp(6)
+    private val gap get() = if (cols == 6) dp(3) else dp(4)
     private val unit get() = (resources.displayMetrics.widthPixels - 2 * dp(10) - (cols - 1) * gap) / cols
     private val prefs by lazy { getSharedPreferences("plitka", MODE_PRIVATE) }
     private val thin = Typeface.create("sans-serif-light", Typeface.NORMAL)
@@ -98,14 +191,11 @@ class MainActivity : AppCompatActivity() {
         val pad = dp(10)
 
         tilesRv = RecyclerView(this).apply {
-            layoutManager = GridLayoutManager(this@MainActivity, cols).apply {
-                spanSizeLookup = object : GridLayoutManager.SpanSizeLookup() {
-                    override fun getSpanSize(p: Int) = if (tiles[p].size == 5) 4 else tiles[p].size
-                }
-            }
+            layoutManager = TileLayoutManager({ cols }, { gap }, { tiles[it].size })
             adapter = TileAdapter()
             clipToPadding = false
-            setPadding(pad - gap / 2, dp(24), pad - gap / 2, dp(80))
+            setPadding(pad, dp(24), pad, dp(80))
+            (itemAnimator as? SimpleItemAnimator)?.supportsChangeAnimations = false
         }
         helper = ItemTouchHelper(object : ItemTouchHelper.SimpleCallback(
             ItemTouchHelper.UP or ItemTouchHelper.DOWN or ItemTouchHelper.LEFT or ItemTouchHelper.RIGHT, 0
@@ -160,7 +250,7 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)   // кнопка «Домой»
         if (settingsView.visibility == View.VISIBLE) hideSettings()
         if (editing) setEditing(false)
-        if (pager.currentItem != 0) pager.currentItem = 0 else tilesRv.smoothScrollToPosition(0)
+        if (pager.currentItem != 0) pager.currentItem = 0 else tilesRv.smoothScrollBy(0, -100000)
     }
 
     override fun onResume() {
@@ -196,8 +286,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyGrid() {
-        (tilesRv.layoutManager as GridLayoutManager).spanCount = cols
-        tilesRv.setPadding(dp(10) - gap / 2, dp(24), dp(10) - gap / 2, dp(80))
+        tilesRv.setPadding(dp(10), dp(24), dp(10), dp(80))
         tilesRv.adapter!!.notifyDataSetChanged()
     }
 
@@ -277,7 +366,7 @@ class MainActivity : AppCompatActivity() {
         tv.setPadding(0, dp(16), 0, 0)
         col.addView(tv)
         col.addView(SeekBar(this).apply {
-            max = 70; progress = trans
+            max = 100; progress = trans
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
                     trans = p; tv.text = "Прозрачность плиток: $p%"
@@ -375,13 +464,14 @@ class MainActivity : AppCompatActivity() {
             tiles += Tile("@clock", 2); tiles += Tile("@date", 2)
             apps.take(8).forEach { tiles += Tile(it.pkg, 1) }
         } else s.split(";").filter { it.isNotEmpty() }.forEach {
-            val (id, sz) = it.split("|")
-            if (id.startsWith("@") || id in installed) tiles += Tile(id, sz.toInt())
+            val parts = it.split("|")
+            val id = parts[0]
+            if (id.startsWith("@") || id in installed) tiles += Tile(id, parts[1].toInt(), parts.getOrNull(2) == "1")
         }
     }
 
     private fun saveTiles() =
-        prefs.edit().putString("tiles", tiles.joinToString(";") { "${it.id}|${it.size}" }).apply()
+        prefs.edit().putString("tiles", tiles.joinToString(";") { "${it.id}|${it.size}|${if (it.bare) 1 else 0}" }).apply()
 
     private fun reload() {
         loadApps()
@@ -479,14 +569,20 @@ class MainActivity : AppCompatActivity() {
 
     // ---------- меню ----------
     private fun tileMenu(v: View, vh: TileVH) {
+        val cur = tiles.getOrNull(vh.bindingAdapterPosition)
         PopupMenu(this, v).apply {
             menu.add(0, 1, 0, "Маленькая"); menu.add(0, 2, 1, "Средняя")
-            menu.add(0, 4, 2, "Широкая"); menu.add(0, 5, 3, "Большая"); menu.add(0, 11, 4, "Открепить")
+            menu.add(0, 4, 2, "Широкая"); menu.add(0, 5, 3, "Большая")
+            menu.add(0, 20, 4, if (cur?.bare == true) "Вернуть фон плитки" else "Прозрачный фон")
+            menu.add(0, 11, 5, "Открепить")
             setOnMenuItemClickListener {
                 val p = vh.bindingAdapterPosition
                 if (p >= 0) {
-                    if (it.itemId == 11) { tiles.removeAt(p); tilesRv.adapter!!.notifyItemRemoved(p) }
-                    else { tiles[p].size = it.itemId; tilesRv.adapter!!.notifyItemChanged(p) }
+                    when (it.itemId) {
+                        11 -> { tiles.removeAt(p); tilesRv.adapter!!.notifyItemRemoved(p) }
+                        20 -> { tiles[p].bare = !tiles[p].bare; tilesRv.adapter!!.notifyItemChanged(p) }
+                        else -> { tiles[p].size = it.itemId; tilesRv.adapter!!.notifyItemChanged(p) }
+                    }
                     saveTiles()
                 }
                 true
@@ -527,6 +623,7 @@ class MainActivity : AppCompatActivity() {
                 textSize = 22f; setTextColor(Color.WHITE); typeface = thin
                 gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), 0, dp(10), 0)
             }
+            listOf(big, label, back).forEach { it.setShadowLayer(4f, 0f, 1f, Color.argb(140, 0, 0, 0)) }
             root.addView(icon, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER))
             root.addView(big, FrameLayout.LayoutParams(MP, MP, Gravity.BOTTOM or Gravity.START))
             root.addView(label, FrameLayout.LayoutParams(MP, MP, Gravity.BOTTOM or Gravity.START))
@@ -536,10 +633,7 @@ class MainActivity : AppCompatActivity() {
 
         override fun onBindViewHolder(vh: TileVH, p: Int) {
             val t = tiles[p]
-            val rowsN = when (t.size) { 1 -> 1; 5 -> 4; else -> 2 }
-            vh.root.layoutParams = GridLayoutManager.LayoutParams(MP, rowsN * (unit + gap) - gap)
-                .apply { setMargins(gap / 2, gap / 2, gap / 2, gap / 2) }
-            vh.root.setBackgroundColor(tileColor)
+            vh.root.setBackgroundColor(if (t.bare) Color.TRANSPARENT else tileColor)
             vh.root.alpha = 1f; vh.root.rotationX = 0f; vh.root.rotationY = 0f
             vh.root.scaleX = if (editing) 0.94f else 1f
             vh.root.scaleY = vh.root.scaleX
